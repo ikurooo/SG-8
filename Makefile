@@ -1,4 +1,4 @@
-.PHONY: up down reset health deploy destroy
+.PHONY: up down reset health deploy destroy test
 
 up:
 	docker compose up -d
@@ -26,3 +26,6 @@ deploy:
 
 destroy:
 	terraform -chdir=infra destroy -auto-approve
+
+test:
+	cd backend && go test -v ./...
