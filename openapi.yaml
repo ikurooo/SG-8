@@ -1,0 +1,448 @@
+openapi: 3.0.3
+
+info:
+  title: Serverless File Compression Platform API
+  version: 0.1.0
+  description: |
+    REST API of the single-user file store. No authentication (single user, out of scope).
+
+    **File bytes never pass through this API.** Uploads and downloads use pre-signed S3 URLs;
+    this API only manages metadata, hands out URLs and starts restores.
+
+    **Upload flow:** `POST /uploads` -> PUT each part directly to S3 (collect the `ETag` of each) ->
+    `POST /uploads/{fileId}/complete`. To resume or to refresh expired URLs, call
+    `POST /uploads/{fileId}/urls`.
+
+    **Download flow:** `GET /files/{fileId}/download`. A `200` response carries a URL. A `202` response
+    means the file is being prepared; poll the same endpoint (the call is idempotent) until it returns `200`.
+
+    **Part size:** the server chooses a fixed part size (64 MiB). The client never sends a part count.
+
+    **CORS:** the API itself needs CORS (OPTIONS + headers) for the browser origin, in addition to the
+    bucket CORS rules.
+
+    Status values, allowed transitions and design decisions (D1 to D7) are defined in `docs/files-record.md`.
+
+servers:
+  - url: http://localhost:4566/restapis/{apiId}/{stage}/_user_request_
+    description: LocalStack
+    variables:
+      apiId:
+        default: REPLACE_WITH_API_ID
+      stage:
+        default: dev
+
+tags:
+  - name: Upload
+  - name: Files
+
+paths:
+  /uploads:
+    post:
+      tags: [Upload]
+      operationId: createUpload
+      summary: Start a multipart upload
+      description: |
+        Validates the metadata, creates the file record in status `UPLOADING`, starts an S3 multipart
+        upload and returns pre-signed URLs for all parts.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUploadRequest'
+      responses:
+        '201':
+          description: Upload created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateUploadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /uploads/{fileId}/urls:
+    parameters:
+      - $ref: '#/components/parameters/FileId'
+    post:
+      tags: [Upload]
+      operationId: getUploadUrls
+      summary: Resume an upload or refresh expired part URLs
+      description: |
+        Lists the parts S3 already has (`ListParts`) and returns fresh pre-signed URLs for the missing
+        ones. If `partNumbers` is given, only those parts are signed. Only valid while the file is
+        `UPLOADING`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadUrlsRequest'
+      responses:
+        '200':
+          description: Completed parts and URLs for the missing parts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadUrlsResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /uploads/{fileId}/complete:
+    parameters:
+      - $ref: '#/components/parameters/FileId'
+    post:
+      tags: [Upload]
+      operationId: completeUpload
+      summary: Finish the upload
+      description: |
+        Runs S3 `CompleteMultipartUpload`, checks that the stored size equals the announced size, then
+        moves the file `UPLOADING -> UPLOADED`. The resulting S3 event starts the compression workflow.
+
+        **Idempotent:** if the file is already `UPLOADED` or later, the current record is returned
+        with `200`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteUploadRequest'
+      responses:
+        '200':
+          description: Upload completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileInfo'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /files:
+    get:
+      tags: [Files]
+      operationId: listFiles
+      summary: List all files with their current state
+      responses:
+        '200':
+          description: All files
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListFilesResponse'
+
+  /files/{fileId}/download:
+    parameters:
+      - $ref: '#/components/parameters/FileId'
+    get:
+      tags: [Files]
+      operationId: downloadFile
+      summary: Get a download URL, or start and poll a restore
+      description: |
+        Behaviour by file status:
+
+        | Status | Result |
+        |---|---|
+        | `UPLOADED`, `STORED_RAW`, `FAILED` | `200` with a pre-signed URL for the original object (ranged GETs give resumable downloads) |
+        | `COMPRESSED` | Conditional update to `RESTORING`, restore workflow started, `202` |
+        | `COMPRESSING`, `RESTORING` | `202` with the current status (no second restore is started) |
+        | `RESTORED` | `200` with a pre-signed URL for the restored copy, valid at most until `restoreExpiresAt`. If the copy has expired or is missing, the file is moved back to `COMPRESSED` and a new restore starts (`202`) |
+        | `UPLOADING`, `DELETING` | `409` |
+
+        Clients poll this endpoint every `retryAfterSeconds` while they receive `202`.
+      responses:
+        '200':
+          description: Download URL available
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DownloadResponse'
+        '202':
+          description: File is being prepared, poll again
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DownloadResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /files/{fileId}:
+    parameters:
+      - $ref: '#/components/parameters/FileId'
+    delete:
+      tags: [Files]
+      operationId: deleteFile
+      summary: Delete a file and all of its objects
+      description: |
+        Sets the status to `DELETING`, stops a running workflow (via the stored `executionArn`), aborts
+        an open multipart upload, removes objects from `originals`, `compressed` and `restored`, then
+        deletes the record. Safe to retry after a partial failure: a record in `DELETING` is simply
+        processed again.
+      responses:
+        '204':
+          description: File deleted
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  parameters:
+    FileId:
+      name: fileId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    BadRequest:
+      description: Invalid input (bad metadata, file too large, missing or wrong parts)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: No file with this id
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: The file is in a status that does not allow this operation
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    FileStatus:
+      type: string
+      enum:
+        - UPLOADING
+        - UPLOADED
+        - COMPRESSING
+        - COMPRESSED
+        - STORED_RAW
+        - FAILED
+        - RESTORING
+        - RESTORED
+        - DELETING
+
+    FileInfo:
+      type: object
+      description: Public view of a file record. Internal fields (uploadId, executionArn, manifestKey, ...) are not exposed.
+      required: [fileId, fileName, size, status, createdAt, updatedAt]
+      properties:
+        fileId:
+          type: string
+          format: uuid
+        fileName:
+          type: string
+        size:
+          type: integer
+          format: int64
+          description: Original size in bytes
+        mimeType:
+          type: string
+        status:
+          $ref: '#/components/schemas/FileStatus'
+        compressedSize:
+          type: integer
+          format: int64
+          description: Total compressed size in bytes. Present for COMPRESSED, RESTORING and RESTORED.
+        restoreExpiresAt:
+          type: string
+          format: date-time
+          description: When the restored copy expires. Present for RESTORED.
+        failureReason:
+          type: string
+          description: Short reason. Present for FAILED.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    CreateUploadRequest:
+      type: object
+      required: [fileName, fileSize]
+      properties:
+        fileName:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[^/\\]+$'
+          description: No path separators
+        fileSize:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 53687091200
+          description: Size in bytes, at most 50 GiB
+        mimeType:
+          type: string
+          default: application/octet-stream
+
+    PartUrl:
+      type: object
+      required: [partNumber, url]
+      properties:
+        partNumber:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        url:
+          type: string
+          format: uri
+          description: Pre-signed PUT URL for this part. The response header `ETag` must be kept.
+
+    CompletedPart:
+      type: object
+      required: [partNumber, etag, size]
+      properties:
+        partNumber:
+          type: integer
+        etag:
+          type: string
+        size:
+          type: integer
+          format: int64
+
+    CreateUploadResponse:
+      type: object
+      required: [fileId, uploadId, partSize, partCount, urlExpiresAt, parts]
+      properties:
+        fileId:
+          type: string
+          format: uuid
+        uploadId:
+          type: string
+        partSize:
+          type: integer
+          format: int64
+          example: 67108864
+          description: Bytes per part (fixed 64 MiB). The last part may be smaller.
+        partCount:
+          type: integer
+          example: 800
+        urlExpiresAt:
+          type: string
+          format: date-time
+        parts:
+          type: array
+          items:
+            $ref: '#/components/schemas/PartUrl'
+
+    UploadUrlsRequest:
+      type: object
+      properties:
+        partNumbers:
+          type: array
+          items:
+            type: integer
+          description: Optional. Sign only these parts instead of all missing ones.
+
+    UploadUrlsResponse:
+      type: object
+      required: [fileId, uploadId, partSize, partCount, completedParts, urlExpiresAt, parts]
+      properties:
+        fileId:
+          type: string
+          format: uuid
+        uploadId:
+          type: string
+        partSize:
+          type: integer
+          format: int64
+        partCount:
+          type: integer
+        completedParts:
+          type: array
+          description: Parts S3 already has; the client skips them and reuses their ETags for /complete.
+          items:
+            $ref: '#/components/schemas/CompletedPart'
+        urlExpiresAt:
+          type: string
+          format: date-time
+        parts:
+          type: array
+          description: Fresh URLs for the parts that are still missing
+          items:
+            $ref: '#/components/schemas/PartUrl'
+
+    CompleteUploadRequest:
+      type: object
+      required: [uploadId, parts]
+      properties:
+        uploadId:
+          type: string
+        parts:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [partNumber, etag]
+            properties:
+              partNumber:
+                type: integer
+                minimum: 1
+              etag:
+                type: string
+                description: Exactly as returned by S3 (including quotes)
+
+    ListFilesResponse:
+      type: object
+      required: [files]
+      properties:
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/FileInfo'
+
+    DownloadResponse:
+      type: object
+      required: [fileId, status]
+      properties:
+        fileId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/FileStatus'
+        url:
+          type: string
+          format: uri
+          description: Pre-signed GET URL. Only present with 200.
+        urlExpiresAt:
+          type: string
+          format: date-time
+        retryAfterSeconds:
+          type: integer
+          description: Polling hint. Only present with 202.
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - INVALID_REQUEST
+                - FILE_TOO_LARGE
+                - NOT_FOUND
+                - INVALID_STATE
+                - UPLOAD_INCOMPLETE
+                - INTERNAL
+            message:
+              type: string
