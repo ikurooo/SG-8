@@ -23,18 +23,20 @@ Timestamps are ISO 8601 UTC strings (`2026-12-12T10:15:30Z`). Sizes are bytes (N
 | `chunkSize` | N | Plan | compression start | |
 | `chunkCount` | N | Plan / Finalize | compression | |
 | `compressedSize` | N | Finalize | end of compression | Absent for `STORED_RAW` |
-| `manifestKey` | S | Finalize | end of compression | `compressed/{fileId}/manifest.json` |
+| `manifestKey` | S | Finalize | end of compression | Key `{fileId}/manifest.json` in bucket `compressed` |
 | `executionArn` | S | Claim (compression), download handler (restore) | workflow start | Current execution; overwritten per run, used by delete to stop it |
 | `restoreExpiresAt` | S | Mark RESTORED | end of restore | Copy valid until then |
 | `failureReason` | S | workflow failure handler | on `FAILED` | Short text |
 
-## S3 keys
+## S3 objects
+
+Written as `bucket / key`. The bucket names are `originals`, `compressed` and `restored`; the key is everything after the bucket.
 
 ```
-originals/{fileId}
-compressed/{fileId}/chunks/{index}
-compressed/{fileId}/manifest.json
-restored/{fileId}/{fileName}
+originals   / {fileId}
+compressed  / {fileId}/chunks/{index}
+compressed  / {fileId}/manifest.json
+restored    / {fileId}/{fileName}
 ```
 
 ## State machine
@@ -65,7 +67,8 @@ deduplicates compression jobs and concurrent restore requests.
 
 ## Decisions
 
-These points were not covered by the project notes. They are working assumptions, so the team can still object, but everyone should build against them from now on.
+These points were not covered by the project notes. They are working assumptions, so the team can still object, but
+everyone should build against them from now on.
 
 | ID | Decision | Reason |
 |---|---|---|
