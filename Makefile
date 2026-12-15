@@ -1,4 +1,14 @@
-.PHONY: up down reset health deploy destroy test
+.PHONY: up down reset health build deploy destroy test test-integration test-e2e test-all require-localstack
+
+# Pick the Lambda architecture that matches this machine's Docker.
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_M),x86_64)
+  GOARCH := amd64
+  TFARCH := x86_64
+else
+  GOARCH := arm64
+  TFARCH := arm64
+endif
 
 up:
 	docker compose up -d
@@ -20,15 +30,35 @@ reset:
 health:
 	curl -s localhost:4566/_localstack/health
 
-deploy:
+build:
+	mkdir -p backend/build/upload
+	cd backend && GOOS=linux GOARCH=$(GOARCH) CGO_ENABLED=0 go build -tags lambda.norpc -o build/upload/bootstrap ./cmd/upload
+	cd backend/build/upload && rm -f ../upload.zip && zip -q -X ../upload.zip bootstrap
+
+deploy: build
 	terraform -chdir=infra init -input=false
-	terraform -chdir=infra apply -auto-approve
+	terraform -chdir=infra apply -auto-approve -var lambda_architecture=$(TFARCH)
 
 destroy:
-	terraform -chdir=infra destroy -auto-approve
+	terraform -chdir=infra destroy -auto-approve -var lambda_architecture=$(TFARCH)
+
+# ---- Tests ----------------------------------------------------------------
+# test              unit tests, no LocalStack needed
+# test-integration  Go code against the real DynamoDB table (needs: make up && make deploy)
+# test-e2e          the deployed system through the API (needs: make up && make deploy)
+# test-all          all three, in this order
+
+require-localstack:
+	@curl -sf localhost:4566/_localstack/health >/dev/null || { echo "LocalStack is not running. Run: make up && make deploy"; exit 1; }
 
 test:
-	cd backend && go test -v ./...
+	cd backend && go test ./...
 
-test-int:
-	cd backend && go test -tags integration ./internal/files -v
+test-integration: require-localstack
+	cd backend && go test -tags integration -count=1 ./...
+
+test-e2e: require-localstack
+	@API_URL=$$(terraform -chdir=infra output -raw api_url 2>/dev/null) || { echo "No deployment found. Run: make deploy"; exit 1; }; \
+	cd backend && API_URL=$$API_URL go test -tags e2e -count=1 -v ./e2e/...
+
+test-all: test test-integration test-e2e
