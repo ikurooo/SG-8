@@ -29,3 +29,6 @@ destroy:
 
 test:
 	cd backend && go test -v ./...
+
+test-int:
+	cd backend && go test -tags integration ./internal/files -v
