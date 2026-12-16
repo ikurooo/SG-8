@@ -55,7 +55,7 @@ deduplicates compression jobs and concurrent restore requests.
 |---|---|---|---|
 | (none) | `UPLOADING` | `POST /uploads` | Marcel |
 | `UPLOADING` | `UPLOADED` | `POST /uploads/{id}/complete` | Marcel |
-| `UPLOADED`, `FAILED` | `COMPRESSING` | Claim step of the compression workflow (`FAILED` allowed for operator re-trigger, UC-08) | Dorian |
+| `UPLOADED`, `FAILED` | `COMPRESSING` | Claim step of the compression workflow (`FAILED` allowed for operator re-trigger, UC-08; waits while `UPLOADING`, see D8) | Dorian |
 | `COMPRESSING` | `COMPRESSED` | Finalize | Dorian |
 | `COMPRESSING` | `STORED_RAW` | Inspect (already compressed or saves < 5 %) | Dorian |
 | `COMPRESSING` | `FAILED` | failure handler | Dorian |
@@ -79,9 +79,10 @@ everyone should build against them from now on.
 | D5 | **A `FAILED` file downloads its original**, because a failed compression always keeps `originals/{fileId}`. | The user never loses access to a file because of an internal failure. |
 | D6 | **The server computes the part count** from a fixed 64 MiB part size. The client does not send it. | A client cannot choose an invalid part count, and the part size matches the compression chunk size. |
 | D7 | **Stale `UPLOADING` records are ignored for now.** The abort lifecycle rule removes abandoned S3 uploads, and the record stays visible as `UPLOADING` in the list, where the user can delete it. A cleanup job is possible later but not part of the first version. | Out of scope for the KPIs and low risk for a single-user system. |
+| D8 | **The S3 event arrives before the record is `UPLOADED`.** Assembling the object (`CompleteMultipartUpload`) is what fires the "Object Created" event that starts the compression workflow. Only after that does `/complete` verify the size and set `UPLOADED`. The **Claim step must therefore retry while the status is still `UPLOADING`** (suggestion: every 2 s for up to 60 s) and only fail after that. | Setting `UPLOADED` before assembling would mark files as ready that may fail to assemble. Keeping the order (assemble, verify, then `UPLOADED`) means `UPLOADED` always guarantees a complete, size-checked object. |
 
 ### Who needs to confirm what
 
-- **Dorian:** D2 (Claim must not accept `DELETING`), D3, D4.
+- **Dorian:** D2 (Claim must not accept `DELETING`), D3, D4, and **D8** (Claim retries while the status is `UPLOADING`).
 - **Florian:** D1 (the 1-day lifecycle rule on `restored` is only a storage cleanup, not the source of truth) and D7.
 - **Robert:** nothing blocking. Status names and fields are fixed, so he can read them for KPIs.

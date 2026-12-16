@@ -1,10 +1,16 @@
-// Package upload implements the upload endpoints of the API (see openapi.yaml).
+// Package upload implements the upload endpoints of the API (see openapi.yaml):
+//
+//	POST /uploads                     Create   (this file)
+//	POST /uploads/{fileId}/urls       URLs     (resume.go)
+//	POST /uploads/{fileId}/complete   Complete (complete.go)
+//
 // It contains the logic only; cmd/upload wires it to API Gateway.
 package upload
 
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -14,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 
 	"filestore/internal/files"
 )
@@ -33,8 +40,11 @@ const (
 
 // Error codes, as listed in openapi.yaml.
 const (
-	CodeInvalidRequest = "INVALID_REQUEST"
-	CodeFileTooLarge   = "FILE_TOO_LARGE"
+	CodeInvalidRequest   = "INVALID_REQUEST"
+	CodeFileTooLarge     = "FILE_TOO_LARGE"
+	CodeNotFound         = "NOT_FOUND"
+	CodeInvalidState     = "INVALID_STATE"
+	CodeUploadIncomplete = "UPLOAD_INCOMPLETE"
 )
 
 // Error is a problem caused by the client. Any other error means a server fault.
@@ -50,10 +60,36 @@ func badRequest(code, format string, args ...any) *Error {
 	return &Error{Status: http.StatusBadRequest, Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
+func notFound() *Error {
+	return &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "file not found"}
+}
+
+func conflict(format string, args ...any) *Error {
+	return &Error{Status: http.StatusConflict, Code: CodeInvalidState, Message: fmt.Sprintf(format, args...)}
+}
+
+// hasCode reports whether err is an AWS API error with one of the given codes.
+func hasCode(err error, codes ...string) bool {
+	var ae smithy.APIError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	for _, c := range codes {
+		if ae.ErrorCode() == c {
+			return true
+		}
+	}
+	return false
+}
+
 // S3API is the part of *s3.Client that the service uses.
 type S3API interface {
 	CreateMultipartUpload(ctx context.Context, in *s3.CreateMultipartUploadInput, opts ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error)
 	AbortMultipartUpload(ctx context.Context, in *s3.AbortMultipartUploadInput, opts ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error)
+	ListParts(ctx context.Context, in *s3.ListPartsInput, opts ...func(*s3.Options)) (*s3.ListPartsOutput, error)
+	CompleteMultipartUpload(ctx context.Context, in *s3.CompleteMultipartUploadInput, opts ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error)
+	HeadObject(ctx context.Context, in *s3.HeadObjectInput, opts ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
+	DeleteObject(ctx context.Context, in *s3.DeleteObjectInput, opts ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
 }
 
 // Presigner is the part of *s3.PresignClient that the service uses.
@@ -64,6 +100,8 @@ type Presigner interface {
 // Records is the part of *files.Store that the service uses.
 type Records interface {
 	Create(ctx context.Context, r files.Record) error
+	Get(ctx context.Context, fileID string) (files.Record, error)
+	Transition(ctx context.Context, fileID string, to files.Status, opts ...files.UpdateOption) (files.Record, error)
 }
 
 // Service implements the upload operations.
@@ -127,20 +165,10 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (*CreateRespons
 	}
 	uploadID := aws.ToString(mp.UploadId)
 
-	ttl := s.urlTTL()
-	parts := make([]PartURL, 0, partCount)
-	for n := 1; n <= partCount; n++ {
-		p, err := s.Presign.PresignUploadPart(ctx, &s3.UploadPartInput{
-			Bucket:     &s.Bucket,
-			Key:        &key,
-			UploadId:   &uploadID,
-			PartNumber: aws.Int32(int32(n)),
-		}, s3.WithPresignExpires(ttl))
-		if err != nil {
-			s.abort(ctx, key, uploadID)
-			return nil, fmt.Errorf("presign part %d: %w", n, err)
-		}
-		parts = append(parts, PartURL{PartNumber: n, URL: p.URL})
+	parts, err := s.signParts(ctx, key, uploadID, allParts(partCount))
+	if err != nil {
+		s.abort(ctx, key, uploadID)
+		return nil, err
 	}
 
 	err = s.Records.Create(ctx, files.Record{
@@ -162,9 +190,48 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (*CreateRespons
 		UploadID:     uploadID,
 		PartSize:     partSize,
 		PartCount:    partCount,
-		URLExpiresAt: s.now().Add(ttl).UTC().Format(time.RFC3339),
+		URLExpiresAt: s.urlExpiry(),
 		Parts:        parts,
 	}, nil
+}
+
+// load returns the record, or a 404 error if it does not exist.
+func (s *Service) load(ctx context.Context, fileID string) (files.Record, error) {
+	rec, err := s.Records.Get(ctx, fileID)
+	if errors.Is(err, files.ErrNotFound) {
+		return files.Record{}, notFound()
+	}
+	if err != nil {
+		return files.Record{}, fmt.Errorf("get record: %w", err)
+	}
+	return rec, nil
+}
+
+// signParts returns pre-signed PUT URLs for the given part numbers.
+func (s *Service) signParts(ctx context.Context, key, uploadID string, numbers []int) ([]PartURL, error) {
+	ttl := s.urlTTL()
+	out := make([]PartURL, 0, len(numbers))
+	for _, n := range numbers {
+		p, err := s.Presign.PresignUploadPart(ctx, &s3.UploadPartInput{
+			Bucket:     &s.Bucket,
+			Key:        &key,
+			UploadId:   &uploadID,
+			PartNumber: aws.Int32(int32(n)),
+		}, s3.WithPresignExpires(ttl))
+		if err != nil {
+			return nil, fmt.Errorf("presign part %d: %w", n, err)
+		}
+		out = append(out, PartURL{PartNumber: n, URL: p.URL})
+	}
+	return out, nil
+}
+
+func allParts(count int) []int {
+	n := make([]int, count)
+	for i := range n {
+		n[i] = i + 1
+	}
+	return n
 }
 
 // abort cancels a multipart upload on a best-effort basis. It ignores the
@@ -226,6 +293,10 @@ func (s *Service) urlTTL() time.Duration {
 		return s.URLTTL
 	}
 	return DefaultURLTTL
+}
+
+func (s *Service) urlExpiry() string {
+	return s.now().Add(s.urlTTL()).UTC().Format(time.RFC3339)
 }
 
 func (s *Service) now() time.Time {

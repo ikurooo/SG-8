@@ -86,35 +86,77 @@ func main() {
 func (a *api) handle(ctx context.Context, req events.APIGatewayProxyRequest) (events.APIGatewayProxyResponse, error) {
 	log.Info("request", "method", req.HTTPMethod, "resource", req.Resource, "requestId", req.RequestContext.RequestID)
 
-	switch {
-	case req.HTTPMethod == http.MethodPost && req.Resource == "/uploads":
-		return a.createUpload(ctx, req), nil
-	default:
-		return a.errorResponse(http.StatusNotFound, "NOT_FOUND", "route not found"), nil
+	if req.HTTPMethod == http.MethodPost {
+		fileID := req.PathParameters["fileId"]
+		switch req.Resource {
+		case "/uploads":
+			return a.createUpload(ctx, req), nil
+		case "/uploads/{fileId}/urls":
+			return a.uploadURLs(ctx, req, fileID), nil
+		case "/uploads/{fileId}/complete":
+			return a.completeUpload(ctx, req, fileID), nil
+		}
 	}
+	return a.errorResponse(http.StatusNotFound, upload.CodeNotFound, "route not found"), nil
 }
 
 func (a *api) createUpload(ctx context.Context, req events.APIGatewayProxyRequest) events.APIGatewayProxyResponse {
-	body := []byte(req.Body)
-	if req.IsBase64Encoded {
-		decoded, err := base64.StdEncoding.DecodeString(req.Body)
-		if err != nil {
-			return a.errorResponse(http.StatusBadRequest, upload.CodeInvalidRequest, "body is not valid base64")
-		}
-		body = decoded
-	}
-
 	var in upload.CreateRequest
-	if err := json.Unmarshal(body, &in); err != nil {
-		return a.errorResponse(http.StatusBadRequest, upload.CodeInvalidRequest, "body must be valid JSON")
+	if resp, bad := a.parseBody(req, &in, true); bad {
+		return resp
 	}
-
 	out, err := a.svc.Create(ctx, in)
 	if err != nil {
 		return a.fail(err)
 	}
 	log.Info("upload created", "fileId", out.FileID, "partCount", out.PartCount)
 	return a.jsonResponse(http.StatusCreated, out)
+}
+
+func (a *api) uploadURLs(ctx context.Context, req events.APIGatewayProxyRequest, fileID string) events.APIGatewayProxyResponse {
+	var in upload.UploadURLsRequest
+	if resp, bad := a.parseBody(req, &in, false); bad { // the body is optional
+		return resp
+	}
+	out, err := a.svc.URLs(ctx, fileID, in)
+	if err != nil {
+		return a.fail(err)
+	}
+	log.Info("upload urls", "fileId", fileID, "completed", len(out.CompletedParts), "signed", len(out.Parts))
+	return a.jsonResponse(http.StatusOK, out)
+}
+
+func (a *api) completeUpload(ctx context.Context, req events.APIGatewayProxyRequest, fileID string) events.APIGatewayProxyResponse {
+	var in upload.CompleteRequest
+	if resp, bad := a.parseBody(req, &in, true); bad {
+		return resp
+	}
+	out, err := a.svc.Complete(ctx, fileID, in)
+	if err != nil {
+		return a.fail(err)
+	}
+	log.Info("upload complete", "fileId", fileID, "status", out.Status)
+	return a.jsonResponse(http.StatusOK, out)
+}
+
+// parseBody decodes the JSON request body into v. It returns (response, true)
+// when the body is invalid. With required=false an empty body is accepted.
+func (a *api) parseBody(req events.APIGatewayProxyRequest, v any, required bool) (events.APIGatewayProxyResponse, bool) {
+	body := []byte(req.Body)
+	if req.IsBase64Encoded {
+		decoded, err := base64.StdEncoding.DecodeString(req.Body)
+		if err != nil {
+			return a.errorResponse(http.StatusBadRequest, upload.CodeInvalidRequest, "body is not valid base64"), true
+		}
+		body = decoded
+	}
+	if len(body) == 0 && !required {
+		return events.APIGatewayProxyResponse{}, false
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return a.errorResponse(http.StatusBadRequest, upload.CodeInvalidRequest, "body must be valid JSON"), true
+	}
+	return events.APIGatewayProxyResponse{}, false
 }
 
 // fail turns an error into a response: client errors keep their message,

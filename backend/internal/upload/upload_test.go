@@ -3,68 +3,10 @@ package upload
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
-
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-
-	"filestore/internal/files"
 )
-
-type fakeS3 struct {
-	created   []*s3.CreateMultipartUploadInput
-	aborted   []*s3.AbortMultipartUploadInput
-	createErr error
-}
-
-func (f *fakeS3) CreateMultipartUpload(_ context.Context, in *s3.CreateMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
-	if f.createErr != nil {
-		return nil, f.createErr
-	}
-	f.created = append(f.created, in)
-	id := "upload-1"
-	return &s3.CreateMultipartUploadOutput{UploadId: &id}, nil
-}
-
-func (f *fakeS3) AbortMultipartUpload(_ context.Context, in *s3.AbortMultipartUploadInput, _ ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
-	f.aborted = append(f.aborted, in)
-	return &s3.AbortMultipartUploadOutput{}, nil
-}
-
-type fakePresigner struct{ calls int }
-
-func (f *fakePresigner) PresignUploadPart(_ context.Context, in *s3.UploadPartInput, _ ...func(*s3.PresignOptions)) (*v4.PresignedHTTPRequest, error) {
-	f.calls++
-	return &v4.PresignedHTTPRequest{URL: fmt.Sprintf("http://localhost:4566/%s/%s?partNumber=%d", *in.Bucket, *in.Key, *in.PartNumber)}, nil
-}
-
-type fakeRecords struct {
-	created []files.Record
-	err     error
-}
-
-func (f *fakeRecords) Create(_ context.Context, r files.Record) error {
-	if f.err != nil {
-		return f.err
-	}
-	f.created = append(f.created, r)
-	return nil
-}
-
-func newService() (*Service, *fakeS3, *fakePresigner, *fakeRecords) {
-	s3f, pf, rf := &fakeS3{}, &fakePresigner{}, &fakeRecords{}
-	return &Service{
-		Records: rf, S3: s3f, Presign: pf, Bucket: "originals",
-		NewID: func() string { return "file-1" },
-		Now:   func() time.Time { return time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC) },
-	}, s3f, pf, rf
-}
-
-const MiB = int64(1 << 20)
 
 func TestCreatePartMath(t *testing.T) {
 	tests := []struct {

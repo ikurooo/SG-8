@@ -70,8 +70,9 @@ paths:
       summary: Resume an upload or refresh expired part URLs
       description: |
         Lists the parts S3 already has (`ListParts`) and returns fresh pre-signed URLs for the missing
-        ones. If `partNumbers` is given, only those parts are signed. Only valid while the file is
-        `UPLOADING`.
+        ones. If `partNumbers` is given, only those parts are signed (even parts S3 already has, to
+        re-upload them). Only valid while the file is `UPLOADING`; otherwise `409 INVALID_STATE`.
+        `400 INVALID_REQUEST` if a part number is outside `1..partCount`.
       requestBody:
         required: false
         content:
@@ -102,7 +103,16 @@ paths:
         moves the file `UPLOADING -> UPLOADED`. The resulting S3 event starts the compression workflow.
 
         **Idempotent:** if the file is already `UPLOADED` or later, the current record is returned
-        with `200`.
+        with `200`. A call that failed halfway (object assembled in S3, record not yet updated) is
+        repaired by repeating it.
+
+        **Errors:** `400 UPLOAD_INCOMPLETE` when parts are missing, S3 rejects an ETag, or the assembled
+        size differs from the announced `fileSize` (the object is then deleted and the upload must be
+        started again); `400 INVALID_REQUEST` for a malformed part list or a foreign `uploadId`;
+        `409 INVALID_STATE` when the file is being deleted or the multipart upload no longer exists.
+
+        The S3 event that starts compression fires when the object is assembled, slightly before the
+        status becomes `UPLOADED` (decision D8).
       requestBody:
         required: true
         content:

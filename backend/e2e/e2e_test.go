@@ -117,6 +117,48 @@ func errorCode(t *testing.T, body []byte) string {
 	return e.Error.Code
 }
 
+func postJSON(t *testing.T, path string, body any) (*http.Response, []byte) {
+	t.Helper()
+	return call(t, http.MethodPost, apiURL(t)+path, body, map[string]string{"Content-Type": "application/json"})
+}
+
+// assembled reports whether a status means "upload finished". Other packages
+// (trigger, workflows) may move the file on right after completion, so tests
+// accept every status that comes after UPLOADED.
+func assembled(s files.Status) bool {
+	switch s {
+	case files.Uploaded, files.Compressing, files.Compressed, files.StoredRaw, files.Failed:
+		return true
+	}
+	return false
+}
+
+func completeUpload(t *testing.T, fileID, uploadID string, parts []upload.CompletePart) files.FileInfo {
+	t.Helper()
+	resp, body := postJSON(t, "/uploads/"+fileID+"/complete", upload.CompleteRequest{UploadID: uploadID, Parts: parts})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("complete: status %d, body %s", resp.StatusCode, body)
+	}
+	var info files.FileInfo
+	if err := json.Unmarshal(body, &info); err != nil {
+		t.Fatalf("complete response is not valid JSON: %v\n%s", err, body)
+	}
+	return info
+}
+
+func putPart(t *testing.T, url string, data []byte) string {
+	t.Helper()
+	resp, body := call(t, http.MethodPut, url, data, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT part: status %d, body %s", resp.StatusCode, body)
+	}
+	etag := resp.Header.Get("ETag")
+	if etag == "" {
+		t.Fatal("S3 returned no ETag for the part")
+	}
+	return etag
+}
+
 // The upload path that exists today: API -> Lambda -> S3 multipart -> DynamoDB,
 // and a direct, browser-style PUT of a part to the pre-signed URL.
 func TestUploadFlow(t *testing.T) {
@@ -141,13 +183,7 @@ func TestUploadFlow(t *testing.T) {
 	}
 
 	// Upload the part exactly as the browser will, and read the ETag.
-	resp, body := call(t, http.MethodPut, created.Parts[0].URL, payload, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT part: status %d, body %s", resp.StatusCode, body)
-	}
-	if resp.Header.Get("ETag") == "" {
-		t.Fatal("S3 returned no ETag for the part")
-	}
+	etag := putPart(t, created.Parts[0].URL, payload)
 
 	// The record must exist and still be UPLOADING (nothing has completed it).
 	rec, err := recordStore(t).Get(context.Background(), created.FileID)
@@ -157,6 +193,42 @@ func TestUploadFlow(t *testing.T) {
 	if rec.Status != files.Uploading || rec.FileName != name || rec.Size != int64(len(payload)) ||
 		rec.UploadID != created.UploadID || rec.PartCount != 1 || rec.MimeType != "text/plain" {
 		t.Errorf("unexpected record: %+v", rec)
+	}
+
+	// /urls must now report the part as done and have nothing left to sign.
+	resp, body := postJSON(t, "/uploads/"+created.FileID+"/urls", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("urls: status %d, body %s", resp.StatusCode, body)
+	}
+	var urls upload.UploadURLsResponse
+	if err := json.Unmarshal(body, &urls); err != nil {
+		t.Fatal(err)
+	}
+	if len(urls.CompletedParts) != 1 || urls.CompletedParts[0].ETag != etag || urls.CompletedParts[0].Size != int64(len(payload)) || len(urls.Parts) != 0 {
+		t.Errorf("unexpected /urls answer: %+v", urls)
+	}
+
+	// Complete the upload.
+	parts := []upload.CompletePart{{PartNumber: 1, ETag: etag}}
+	info := completeUpload(t, created.FileID, created.UploadID, parts)
+	if !assembled(info.Status) || info.Size != int64(len(payload)) || info.FileName != name {
+		t.Errorf("unexpected info after complete: %+v", info)
+	}
+	rec, err = recordStore(t).Get(context.Background(), created.FileID)
+	if err != nil || !assembled(rec.Status) || rec.UploadID != "" {
+		t.Errorf("record after complete: %+v, %v", rec, err)
+	}
+
+	// A repeated complete must give the same answer (idempotent).
+	again := completeUpload(t, created.FileID, created.UploadID, parts)
+	if !assembled(again.Status) || again.FileID != created.FileID {
+		t.Errorf("repeated complete: %+v", again)
+	}
+
+	// Once assembled, no more upload URLs are handed out.
+	resp, body = postJSON(t, "/uploads/"+created.FileID+"/urls", nil)
+	if resp.StatusCode != http.StatusConflict || errorCode(t, body) != "INVALID_STATE" {
+		t.Errorf("urls after complete: status %d, body %s", resp.StatusCode, body)
 	}
 }
 
@@ -216,16 +288,103 @@ func TestCORS(t *testing.T) {
 	}
 }
 
+// A real resume: the second (last) part arrives first, the client "loses its
+// connection", asks /urls what is missing, uploads the rest and completes.
+// Uploads about 64 MiB through LocalStack; skipped with `go test -short`.
+func TestResumeAndComplete(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uploads 64 MiB")
+	}
+	name := fmt.Sprintf("e2e-resume-%d.bin", time.Now().UnixNano())
+	size := upload.DefaultPartSize + 1
+	created := createUpload(t, upload.CreateRequest{FileName: name, FileSize: size})
+	if created.PartCount != 2 {
+		t.Fatalf("want 2 parts, got %+v", created)
+	}
+
+	etag2 := putPart(t, created.Parts[1].URL, []byte{0x42}) // last part: 1 byte
+
+	resp, body := postJSON(t, "/uploads/"+created.FileID+"/urls", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("urls: status %d, body %s", resp.StatusCode, body)
+	}
+	var urls upload.UploadURLsResponse
+	if err := json.Unmarshal(body, &urls); err != nil {
+		t.Fatal(err)
+	}
+	if len(urls.CompletedParts) != 1 || urls.CompletedParts[0].PartNumber != 2 || urls.CompletedParts[0].ETag != etag2 {
+		t.Fatalf("completedParts: %+v", urls.CompletedParts)
+	}
+	if len(urls.Parts) != 1 || urls.Parts[0].PartNumber != 1 {
+		t.Fatalf("only part 1 should be left to sign: %+v", urls.Parts)
+	}
+
+	// Completing too early must fail and leave the upload resumable.
+	resp, body = postJSON(t, "/uploads/"+created.FileID+"/complete", upload.CompleteRequest{
+		UploadID: created.UploadID, Parts: []upload.CompletePart{{PartNumber: 2, ETag: etag2}},
+	})
+	if resp.StatusCode != http.StatusBadRequest || errorCode(t, body) != "UPLOAD_INCOMPLETE" {
+		t.Fatalf("early complete: status %d, body %s", resp.StatusCode, body)
+	}
+
+	etag1 := putPart(t, urls.Parts[0].URL, bytes.Repeat([]byte{0x41}, int(upload.DefaultPartSize)))
+
+	// The client may send the parts in any order.
+	info := completeUpload(t, created.FileID, created.UploadID, []upload.CompletePart{
+		{PartNumber: 2, ETag: etag2}, {PartNumber: 1, ETag: etag1},
+	})
+	if !assembled(info.Status) || info.Size != size {
+		t.Errorf("unexpected info: %+v", info)
+	}
+}
+
+func TestUploadErrors(t *testing.T) {
+	t.Run("unknown file", func(t *testing.T) {
+		for _, path := range []string{"/uploads/does-not-exist/urls", "/uploads/does-not-exist/complete"} {
+			resp, body := postJSON(t, path, upload.CompleteRequest{UploadID: "x", Parts: []upload.CompletePart{{PartNumber: 1, ETag: "x"}}})
+			if resp.StatusCode != http.StatusNotFound || errorCode(t, body) != "NOT_FOUND" {
+				t.Errorf("%s: status %d, body %s", path, resp.StatusCode, body)
+			}
+		}
+	})
+
+	t.Run("complete without parts", func(t *testing.T) {
+		created := createUpload(t, upload.CreateRequest{FileName: "e2e-noparts.txt", FileSize: 5})
+		resp, body := postJSON(t, "/uploads/"+created.FileID+"/complete", upload.CompleteRequest{UploadID: created.UploadID})
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, body) != "UPLOAD_INCOMPLETE" {
+			t.Errorf("status %d, body %s", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("complete with a foreign uploadId", func(t *testing.T) {
+		created := createUpload(t, upload.CreateRequest{FileName: "e2e-foreign.txt", FileSize: 5})
+		resp, body := postJSON(t, "/uploads/"+created.FileID+"/complete", upload.CompleteRequest{
+			UploadID: "not-mine", Parts: []upload.CompletePart{{PartNumber: 1, ETag: "x"}},
+		})
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, body) != "INVALID_REQUEST" {
+			t.Errorf("status %d, body %s", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("part count that does not fit", func(t *testing.T) {
+		created := createUpload(t, upload.CreateRequest{FileName: "e2e-range.txt", FileSize: 5})
+		resp, body := postJSON(t, "/uploads/"+created.FileID+"/urls", upload.UploadURLsRequest{PartNumbers: []int{2}})
+		if resp.StatusCode != http.StatusBadRequest || errorCode(t, body) != "INVALID_REQUEST" {
+			t.Errorf("status %d, body %s", resp.StatusCode, body)
+		}
+	})
+}
+
 // TestFullRoundTrip is the target for the whole system:
 //
 //	upload -> complete -> compression -> download -> byte-identical.
 //
 // It is skipped until those endpoints are deployed. Enable one step at a time.
 func TestFullRoundTrip(t *testing.T) {
-	t.Skip("needs POST /uploads/{id}/complete, the compression workflow and GET /files/{id}/download")
+	t.Skip("needs the compression workflow, GET /files and GET /files/{id}/download")
 
 	// 1. POST /uploads, PUT all parts, collect ETags            (works today, see TestUploadFlow)
-	// 2. POST /uploads/{id}/complete                            -> status UPLOADED
+	// 2. POST /uploads/{id}/complete                            (works today) -> status UPLOADED
 	// 3. poll GET /files until status is COMPRESSED or STORED_RAW (timeout 2 min)
 	// 4. GET /files/{id}/download, poll while 202, then GET the URL
 	// 5. compare SHA-256 of the downloaded bytes with the original
