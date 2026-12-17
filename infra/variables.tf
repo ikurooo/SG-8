@@ -26,3 +26,9 @@ variable "stage_name" {
   type        = string
   default     = "dev"
 }
+
+variable "restore_state_machine_arn" {
+  description = "ARN of the restore workflow (Step Functions). Leave empty until the workflow exists; downloads of compressed files then answer 503."
+  type        = string
+  default     = ""
+}

@@ -81,6 +81,12 @@ everyone should build against them from now on.
 | D7 | **Stale `UPLOADING` records are ignored for now.** The abort lifecycle rule removes abandoned S3 uploads, and the record stays visible as `UPLOADING` in the list, where the user can delete it. A cleanup job is possible later but not part of the first version. | Out of scope for the KPIs and low risk for a single-user system. |
 | D8 | **The S3 event arrives before the record is `UPLOADED`.** Assembling the object (`CompleteMultipartUpload`) is what fires the "Object Created" event that starts the compression workflow. Only after that does `/complete` verify the size and set `UPLOADED`. The **Claim step must therefore retry while the status is still `UPLOADING`** (suggestion: every 2 s for up to 60 s) and only fail after that. | Setting `UPLOADED` before assembling would mark files as ready that may fail to assemble. Keeping the order (assemble, verify, then `UPLOADED`) means `UPLOADED` always guarantees a complete, size-checked object. |
 
+### Where the decisions are implemented
+
+- **D1** lazy expiry, **D2** `DELETING`, **D5** download of a `FAILED` file: `backend/internal/filesapi`.
+- **D6** part count, **D8** order of assembling and `UPLOADED`: `backend/internal/upload`.
+- The state machine itself: `backend/internal/files/status.go` (tests compare it with the table above).
+
 ### Who needs to confirm what
 
 - **Dorian:** D2 (Claim must not accept `DELETING`), D3, D4, and **D8** (Claim retries while the status is `UPLOADING`).

@@ -50,6 +50,13 @@ data "aws_iam_policy_document" "api" {
     resources = [for b in aws_s3_bucket.b : b.arn]
   }
 
+  # Start the restore workflow and stop running workflows when a file is deleted.
+  statement {
+    sid       = "Workflows"
+    actions   = ["states:StartExecution", "states:StopExecution"]
+    resources = ["*"]
+  }
+
   statement {
     sid       = "Logs"
     actions   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
@@ -64,28 +71,42 @@ resource "aws_iam_role_policy" "api" {
 }
 
 # ---------------------------------------------------------------------------
-# Functions. The zip files are created by `make build` (see Makefile).
-# LocalStack injects AWS_ENDPOINT_URL into the function itself, so only the
-# browser-facing S3 address is set here.
+# Functions. The zip files are created by `make build` (see Makefile), one per
+# folder in backend/cmd. LocalStack injects AWS_ENDPOINT_URL into the function
+# itself, so only the browser-facing S3 address is set here.
 # ---------------------------------------------------------------------------
 
-resource "aws_lambda_function" "upload" {
-  function_name    = "upload"
+locals {
+  function_names = toset(["upload", "files", "download"])
+
+  common_env = {
+    TABLE_NAME         = aws_dynamodb_table.files.name
+    BUCKET_ORIGINALS   = aws_s3_bucket.b["originals"].bucket
+    BUCKET_COMPRESSED  = aws_s3_bucket.b["compressed"].bucket
+    BUCKET_RESTORED    = aws_s3_bucket.b["restored"].bucket
+    S3_PUBLIC_ENDPOINT = var.s3_public_endpoint
+    ALLOWED_ORIGIN     = var.allowed_origin
+  }
+}
+
+resource "aws_lambda_function" "fn" {
+  for_each = local.function_names
+
+  function_name    = each.key
   role             = aws_iam_role.api.arn
   runtime          = "provided.al2023"
   handler          = "bootstrap"
   architectures    = [var.lambda_architecture]
-  filename         = "${path.module}/../backend/build/upload.zip"
-  source_code_hash = filebase64sha256("${path.module}/../backend/build/upload.zip")
+  filename         = "${path.module}/../backend/build/${each.key}.zip"
+  source_code_hash = filebase64sha256("${path.module}/../backend/build/${each.key}.zip")
   timeout          = 30
   memory_size      = 512
 
   environment {
-    variables = {
-      TABLE_NAME         = aws_dynamodb_table.files.name
-      BUCKET_ORIGINALS   = aws_s3_bucket.b["originals"].bucket
-      S3_PUBLIC_ENDPOINT = var.s3_public_endpoint
-      ALLOWED_ORIGIN     = var.allowed_origin
-    }
+    variables = merge(
+      local.common_env,
+      # only the functions that can start a restore need the workflow
+      each.key == "upload" ? {} : { RESTORE_STATE_MACHINE_ARN = var.restore_state_machine_arn },
+    )
   }
 }

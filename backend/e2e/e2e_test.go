@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 
 	"filestore/internal/files"
+	"filestore/internal/filesapi"
 	"filestore/internal/upload"
 )
 
@@ -375,18 +377,176 @@ func TestUploadErrors(t *testing.T) {
 	})
 }
 
+func getPath(t *testing.T, path string) (*http.Response, []byte) {
+	t.Helper()
+	return call(t, http.MethodGet, apiURL(t)+path, nil, nil)
+}
+
+func listFiles(t *testing.T) []files.FileInfo {
+	t.Helper()
+	resp, body := getPath(t, "/files")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /files: status %d, body %s", resp.StatusCode, body)
+	}
+	var out struct {
+		Files []files.FileInfo `json:"files"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("list is not valid JSON: %v\n%s", err, body)
+	}
+	return out.Files
+}
+
+func findFile(list []files.FileInfo, id string) (files.FileInfo, bool) {
+	for _, f := range list {
+		if f.FileID == id {
+			return f, true
+		}
+	}
+	return files.FileInfo{}, false
+}
+
+// downloadURL asks for a download link. While the file is being prepared (202)
+// it polls, as the web app does. It skips the test if a restore is needed but
+// the restore workflow is not deployed yet (503).
+func downloadURL(t *testing.T, fileID string) filesapi.DownloadResponse {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		resp, body := getPath(t, "/files/"+fileID+"/download")
+		switch resp.StatusCode {
+		case http.StatusOK:
+			var out filesapi.DownloadResponse
+			if err := json.Unmarshal(body, &out); err != nil || out.URL == "" {
+				t.Fatalf("download 200 without a URL: %s", body)
+			}
+			return out
+		case http.StatusAccepted:
+			if time.Now().After(deadline) {
+				t.Fatalf("file still not ready after 2 minutes: %s", body)
+			}
+			time.Sleep(time.Duration(filesapi.RetryAfterSeconds) * time.Second)
+		case http.StatusServiceUnavailable:
+			t.Skipf("the file needs a restore, but the restore workflow is not deployed: %s", body)
+		default:
+			t.Fatalf("download: status %d, body %s", resp.StatusCode, body)
+		}
+	}
+}
+
+// The whole life of a small file through the real API: upload, list, download
+// (bytes must be identical), delete, and proof that nothing is left behind.
+// Works for compressed files too once the workflows exist: the download then
+// restores first, and the test polls.
+func TestListDownloadAndDelete(t *testing.T) {
+	payload := []byte(fmt.Sprintf("hello, list download delete %d\n", time.Now().UnixNano()))
+	name := fmt.Sprintf("e2e life \u00fc %d.txt", time.Now().UnixNano()) // space and non-ASCII on purpose
+
+	created := createUpload(t, upload.CreateRequest{FileName: name, FileSize: int64(len(payload)), MimeType: "text/plain"})
+	etag := putPart(t, created.Parts[0].URL, payload)
+	completeUpload(t, created.FileID, created.UploadID, []upload.CompletePart{{PartNumber: 1, ETag: etag}})
+
+	// list
+	resp, raw := getPath(t, "/files")
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Access-Control-Allow-Origin") != origin {
+		t.Fatalf("GET /files: status %d, CORS %q", resp.StatusCode, resp.Header.Get("Access-Control-Allow-Origin"))
+	}
+	if strings.Contains(string(raw), created.UploadID) || strings.Contains(string(raw), "executionArn") {
+		t.Error("the list must not expose internal fields")
+	}
+	info, ok := findFile(listFiles(t), created.FileID)
+	if !ok || info.FileName != name || info.Size != int64(len(payload)) || !assembled(info.Status) {
+		t.Fatalf("listed file: %+v (found %v)", info, ok)
+	}
+
+	// download: the bytes must be identical
+	dl := downloadURL(t, created.FileID)
+	resp, body := call(t, http.MethodGet, dl.URL, nil, nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, payload) {
+		t.Fatalf("downloaded file differs: status %d, %q", resp.StatusCode, body)
+	}
+	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, "filename*=UTF-8''e2e%20life%20%C3%BC") {
+		t.Errorf("Content-Disposition does not carry the real name: %q", cd)
+	}
+
+	// delete
+	resp, body = call(t, http.MethodDelete, apiURL(t)+"/files/"+created.FileID, nil, nil)
+	if resp.StatusCode != http.StatusNoContent || len(body) != 0 {
+		t.Fatalf("DELETE: status %d, body %s", resp.StatusCode, body)
+	}
+	if _, still := findFile(listFiles(t), created.FileID); still {
+		t.Error("the file is still listed after deleting it")
+	}
+	if _, err := recordStore(t).Get(context.Background(), created.FileID); !errors.Is(err, files.ErrNotFound) {
+		t.Errorf("the record must be gone, got %v", err)
+	}
+	// the old link must lead nowhere: the object itself is gone
+	if resp, _ := call(t, http.MethodGet, dl.URL, nil, nil); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("the object must be deleted from S3, got status %d", resp.StatusCode)
+	}
+
+	// everything about a deleted file answers 404
+	resp, body = call(t, http.MethodDelete, apiURL(t)+"/files/"+created.FileID, nil, nil)
+	if resp.StatusCode != http.StatusNotFound || errorCode(t, body) != "NOT_FOUND" {
+		t.Errorf("second DELETE: status %d, body %s", resp.StatusCode, body)
+	}
+	resp, body = getPath(t, "/files/"+created.FileID+"/download")
+	if resp.StatusCode != http.StatusNotFound || errorCode(t, body) != "NOT_FOUND" {
+		t.Errorf("download after delete: status %d, body %s", resp.StatusCode, body)
+	}
+}
+
+// Deleting while the upload is still open must also abort it in S3.
+func TestDeleteWhileUploading(t *testing.T) {
+	created := createUpload(t, upload.CreateRequest{FileName: fmt.Sprintf("e2e-abort-%d.bin", time.Now().UnixNano()), FileSize: 5})
+	putPart(t, created.Parts[0].URL, []byte("12345"))
+
+	// not downloadable while it is UPLOADING
+	resp, body := getPath(t, "/files/"+created.FileID+"/download")
+	if resp.StatusCode != http.StatusConflict || errorCode(t, body) != "INVALID_STATE" {
+		t.Errorf("download while uploading: status %d, body %s", resp.StatusCode, body)
+	}
+
+	resp, body = call(t, http.MethodDelete, apiURL(t)+"/files/"+created.FileID, nil, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE: status %d, body %s", resp.StatusCode, body)
+	}
+	if _, err := recordStore(t).Get(context.Background(), created.FileID); !errors.Is(err, files.ErrNotFound) {
+		t.Errorf("the record must be gone, got %v", err)
+	}
+	// the multipart upload no longer exists, so a late part must be refused
+	if resp, _ := call(t, http.MethodPut, created.Parts[0].URL, []byte("late"), nil); resp.StatusCode == http.StatusOK {
+		t.Error("S3 accepted a part for an aborted upload")
+	}
+}
+
+func TestFilesCORS(t *testing.T) {
+	for _, path := range []string{"/files", "/files/some-id", "/files/some-id/download"} {
+		hdr := map[string]string{"Origin": origin, "Access-Control-Request-Method": "GET"}
+		resp, _ := call(t, http.MethodOptions, apiURL(t)+path, nil, hdr)
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Access-Control-Allow-Origin") != origin {
+			t.Errorf("%s: preflight status %d, Allow-Origin %q", path, resp.StatusCode, resp.Header.Get("Access-Control-Allow-Origin"))
+		}
+	}
+	// error responses need the header too, or the app cannot read them
+	resp, _ := getPath(t, "/files/does-not-exist/download")
+	if resp.StatusCode != http.StatusNotFound || resp.Header.Get("Access-Control-Allow-Origin") != origin {
+		t.Errorf("404 response: status %d, Allow-Origin %q", resp.StatusCode, resp.Header.Get("Access-Control-Allow-Origin"))
+	}
+}
+
 // TestFullRoundTrip is the target for the whole system:
 //
 //	upload -> complete -> compression -> download -> byte-identical.
 //
 // It is skipped until those endpoints are deployed. Enable one step at a time.
 func TestFullRoundTrip(t *testing.T) {
-	t.Skip("needs the compression workflow, GET /files and GET /files/{id}/download")
+	t.Skip("needs the trigger and the compression workflow; TestListDownloadAndDelete already covers the uncompressed path")
 
 	// 1. POST /uploads, PUT all parts, collect ETags            (works today, see TestUploadFlow)
 	// 2. POST /uploads/{id}/complete                            (works today) -> status UPLOADED
-	// 3. poll GET /files until status is COMPRESSED or STORED_RAW (timeout 2 min)
-	// 4. GET /files/{id}/download, poll while 202, then GET the URL
+	// 3. poll GET /files until status is COMPRESSED or STORED_RAW (timeout 2 min)   <- needs trigger + workflow
+	// 4. GET /files/{id}/download, poll while 202, then GET the URL (works today, see downloadURL)
 	// 5. compare SHA-256 of the downloaded bytes with the original
-	// 6. DELETE /files/{id} and check that the record is gone
+	// 6. DELETE /files/{id} and check that the record is gone (works today)
 }

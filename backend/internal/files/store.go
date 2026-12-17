@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,7 +21,7 @@ var (
 )
 
 // TransitionError is returned when the record exists but is not in a status
-// that allows the requested transition. Current is the status found.
+// that allows the requested change. Current is the status found.
 type TransitionError struct {
 	FileID  string
 	Current Status
@@ -36,6 +37,8 @@ type DynamoAPI interface {
 	PutItem(ctx context.Context, in *dynamodb.PutItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
 	GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
 	UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error)
+	DeleteItem(ctx context.Context, in *dynamodb.DeleteItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
+	Scan(ctx context.Context, in *dynamodb.ScanInput, opts ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error)
 }
 
 // Store reads and writes file records.
@@ -95,8 +98,49 @@ func (s *Store) Get(ctx context.Context, fileID string) (Record, error) {
 	return r, nil
 }
 
-// UpdateOption adds extra attribute changes to a Transition. They are applied
-// in the same atomic update as the status change.
+// List returns all records, newest first. It reads the whole table, which is
+// fine for a single-user store; add an index before this grows large.
+func (s *Store) List(ctx context.Context) ([]Record, error) {
+	out := []Record{}
+	var start map[string]types.AttributeValue
+	for {
+		res, err := s.DB.Scan(ctx, &dynamodb.ScanInput{
+			TableName:         &s.Table,
+			ExclusiveStartKey: start,
+			ConsistentRead:    boolPtr(true),
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range res.Items {
+			var r Record
+			if err := attributevalue.UnmarshalMap(item, &r); err != nil {
+				return nil, err
+			}
+			out = append(out, r)
+		}
+		if len(res.LastEvaluatedKey) == 0 {
+			break
+		}
+		start = res.LastEvaluatedKey
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].FileID < out[j].FileID
+	})
+	return out, nil
+}
+
+// Delete removes the record. Deleting a record that does not exist is not an error.
+func (s *Store) Delete(ctx context.Context, fileID string) error {
+	_, err := s.DB.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &s.Table, Key: key(fileID)})
+	return err
+}
+
+// UpdateOption adds extra attribute changes to an update. They are applied in
+// the same atomic update as the rest of the change.
 type UpdateOption func(*update)
 
 type update struct {
@@ -104,12 +148,12 @@ type update struct {
 	removes []string
 }
 
-// Set assigns an attribute together with the status change.
+// Set assigns an attribute.
 func Set(attr string, value any) UpdateOption {
 	return func(u *update) { u.sets[attr] = value }
 }
 
-// Remove deletes an attribute together with the status change.
+// Remove deletes an attribute.
 func Remove(attr string) UpdateOption {
 	return func(u *update) { u.removes = append(u.removes, attr) }
 }
@@ -124,6 +168,20 @@ func (s *Store) Transition(ctx context.Context, fileID string, to Status, opts .
 	if err != nil {
 		return Record{}, err
 	}
+	return s.run(ctx, in, fileID, to)
+}
+
+// SetWhile changes attributes without changing the status, but only while the
+// file is still in `status`. Errors are the same as for Transition.
+func (s *Store) SetWhile(ctx context.Context, fileID string, status Status, opts ...UpdateOption) (Record, error) {
+	in, err := buildSetWhile(s.Table, fileID, status, s.now(), opts)
+	if err != nil {
+		return Record{}, err
+	}
+	return s.run(ctx, in, fileID, status)
+}
+
+func (s *Store) run(ctx context.Context, in *dynamodb.UpdateItemInput, fileID string, to Status) (Record, error) {
 	out, err := s.DB.UpdateItem(ctx, in)
 	if err != nil {
 		var ccf *types.ConditionalCheckFailedException
@@ -151,37 +209,14 @@ func buildTransition(table, fileID string, to Status, now string, opts []UpdateO
 		return nil, fmt.Errorf("status %s cannot be entered by a transition", to)
 	}
 
-	u := &update{sets: map[string]any{}}
-	for _, o := range opts {
-		o(u)
-	}
-
 	names := map[string]string{"#status": "status", "#updatedAt": "updatedAt"}
 	values := map[string]types.AttributeValue{
 		":to":  &types.AttributeValueMemberS{Value: string(to)},
 		":now": &types.AttributeValueMemberS{Value: now},
 	}
-
-	sets := []string{"#status = :to", "#updatedAt = :now"}
-	for i, attr := range sortedKeys(u.sets) {
-		n, v := fmt.Sprintf("#s%d", i), fmt.Sprintf(":s%d", i)
-		av, err := attributevalue.Marshal(u.sets[attr])
-		if err != nil {
-			return nil, err
-		}
-		names[n], values[v] = attr, av
-		sets = append(sets, n+" = "+v)
-	}
-	expr := "SET " + strings.Join(sets, ", ")
-
-	if len(u.removes) > 0 {
-		var rm []string
-		for i, attr := range u.removes {
-			n := fmt.Sprintf("#r%d", i)
-			names[n] = attr
-			rm = append(rm, n)
-		}
-		expr += " REMOVE " + strings.Join(rm, ", ")
+	sets, removes, err := applyOptions(opts, names, values)
+	if err != nil {
+		return nil, err
 	}
 
 	var in []string
@@ -192,6 +227,32 @@ func buildTransition(table, fileID string, to Status, now string, opts []UpdateO
 	}
 	cond := "attribute_exists(fileId) AND #status IN (" + strings.Join(in, ", ") + ")"
 
+	return updateInput(table, fileID, append([]string{"#status = :to", "#updatedAt = :now"}, sets...), removes, cond, names, values), nil
+}
+
+// buildSetWhile builds an update that keeps the status and requires it to match.
+func buildSetWhile(table, fileID string, status Status, now string, opts []UpdateOption) (*dynamodb.UpdateItemInput, error) {
+	if !Valid(status) {
+		return nil, fmt.Errorf("unknown status %q", status)
+	}
+	names := map[string]string{"#status": "status", "#updatedAt": "updatedAt"}
+	values := map[string]types.AttributeValue{
+		":cur": &types.AttributeValueMemberS{Value: string(status)},
+		":now": &types.AttributeValueMemberS{Value: now},
+	}
+	sets, removes, err := applyOptions(opts, names, values)
+	if err != nil {
+		return nil, err
+	}
+	cond := "attribute_exists(fileId) AND #status = :cur"
+	return updateInput(table, fileID, append([]string{"#updatedAt = :now"}, sets...), removes, cond, names, values), nil
+}
+
+func updateInput(table, fileID string, sets, removes []string, cond string, names map[string]string, values map[string]types.AttributeValue) *dynamodb.UpdateItemInput {
+	expr := "SET " + strings.Join(sets, ", ")
+	if len(removes) > 0 {
+		expr += " REMOVE " + strings.Join(removes, ", ")
+	}
 	return &dynamodb.UpdateItemInput{
 		TableName:                 &table,
 		Key:                       key(fileID),
@@ -200,7 +261,31 @@ func buildTransition(table, fileID string, to Status, now string, opts []UpdateO
 		ExpressionAttributeNames:  names,
 		ExpressionAttributeValues: values,
 		ReturnValues:              types.ReturnValueAllNew,
-	}, nil
+	}
+}
+
+// applyOptions turns the extra attribute changes into SET and REMOVE parts and
+// registers their placeholders.
+func applyOptions(opts []UpdateOption, names map[string]string, values map[string]types.AttributeValue) (sets, removes []string, err error) {
+	u := &update{sets: map[string]any{}}
+	for _, o := range opts {
+		o(u)
+	}
+	for i, attr := range sortedKeys(u.sets) {
+		n, v := fmt.Sprintf("#s%d", i), fmt.Sprintf(":s%d", i)
+		av, merr := attributevalue.Marshal(u.sets[attr])
+		if merr != nil {
+			return nil, nil, merr
+		}
+		names[n], values[v] = attr, av
+		sets = append(sets, n+" = "+v)
+	}
+	for i, attr := range u.removes {
+		n := fmt.Sprintf("#r%d", i)
+		names[n] = attr
+		removes = append(removes, n)
+	}
+	return sets, removes, nil
 }
 
 func key(fileID string) map[string]types.AttributeValue {
@@ -212,14 +297,19 @@ func sortedKeys(m map[string]any) []string {
 	for k := range m {
 		keys = append(keys, k)
 	}
-	// small insertion sort keeps the expression deterministic without extra imports
-	for i := 1; i < len(keys); i++ {
-		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
-			keys[j], keys[j-1] = keys[j-1], keys[j]
-		}
-	}
+	sort.Strings(keys)
 	return keys
 }
 
 func strPtr(s string) *string { return &s }
 func boolPtr(b bool) *bool    { return &b }
+
+// Changes reports what a list of options sets and removes. It lets fakes in
+// other packages' tests apply an update the way DynamoDB would.
+func Changes(opts ...UpdateOption) (sets map[string]any, removes []string) {
+	u := &update{sets: map[string]any{}}
+	for _, o := range opts {
+		o(u)
+	}
+	return u.sets, u.removes
+}

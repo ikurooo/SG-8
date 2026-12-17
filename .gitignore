@@ -39,4 +39,4 @@ frontend/dist/
 .idea/
 .vscode/*
 !.vscode/extensions.json
-*.swp
+*.swpvolume/

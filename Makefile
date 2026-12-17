@@ -24,16 +24,20 @@ down:
 
 reset:
 	docker compose down -v
-	rm -rf .localstack infra/terraform.tfstate*
+	rm -rf volume .localstack infra/terraform.tfstate*
 	$(MAKE) up
 
 health:
 	curl -s localhost:4566/_localstack/health
 
 build:
-	mkdir -p backend/build/upload
-	cd backend && GOOS=linux GOARCH=$(GOARCH) CGO_ENABLED=0 go build -tags lambda.norpc -o build/upload/bootstrap ./cmd/upload
-	cd backend/build/upload && rm -f ../upload.zip && zip -q -X ../upload.zip bootstrap
+	mkdir -p backend/build
+	@for fn in upload files download; do \
+		echo "building $$fn"; \
+		mkdir -p backend/build/$$fn; \
+		(cd backend && GOOS=linux GOARCH=$(GOARCH) CGO_ENABLED=0 go build -tags lambda.norpc -o build/$$fn/bootstrap ./cmd/$$fn) || exit 1; \
+		(cd backend/build/$$fn && rm -f ../$$fn.zip && zip -q -X ../$$fn.zip bootstrap) || exit 1; \
+	done
 
 deploy: build
 	terraform -chdir=infra init -input=false

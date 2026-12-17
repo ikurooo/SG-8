@@ -3,7 +3,14 @@ resource "aws_api_gateway_rest_api" "api" {
 }
 
 # ---------------------------------------------------------------------------
-# /uploads, /uploads/{fileId}/urls, /uploads/{fileId}/complete
+# Resources (the URL tree)
+#
+#   /uploads
+#   /uploads/{fileId}/urls
+#   /uploads/{fileId}/complete
+#   /files
+#   /files/{fileId}
+#   /files/{fileId}/download
 # ---------------------------------------------------------------------------
 
 resource "aws_api_gateway_resource" "uploads" {
@@ -30,58 +37,83 @@ resource "aws_api_gateway_resource" "upload_complete" {
   path_part   = "complete"
 }
 
+resource "aws_api_gateway_resource" "files" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  parent_id   = aws_api_gateway_rest_api.api.root_resource_id
+  path_part   = "files"
+}
+
+resource "aws_api_gateway_resource" "file_item" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  parent_id   = aws_api_gateway_resource.files.id
+  path_part   = "{fileId}"
+}
+
+resource "aws_api_gateway_resource" "file_download" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  parent_id   = aws_api_gateway_resource.file_item.id
+  path_part   = "download"
+}
+
+# ---------------------------------------------------------------------------
+# Routes. To add one: add it here and handle its path in the function's main.go.
+# Every route gets its method, a Lambda proxy integration and CORS preflight.
+# ---------------------------------------------------------------------------
+
 locals {
-  # All POST routes served by the upload function. To add a route: add it here
-  # and add its path to the switch in backend/cmd/upload/main.go.
-  upload_routes = {
-    create   = aws_api_gateway_resource.uploads.id
-    urls     = aws_api_gateway_resource.upload_urls.id
-    complete = aws_api_gateway_resource.upload_complete.id
+  routes = {
+    upload_create   = { resource = aws_api_gateway_resource.uploads.id, method = "POST", fn = "upload" }
+    upload_urls     = { resource = aws_api_gateway_resource.upload_urls.id, method = "POST", fn = "upload" }
+    upload_complete = { resource = aws_api_gateway_resource.upload_complete.id, method = "POST", fn = "upload" }
+    files_list      = { resource = aws_api_gateway_resource.files.id, method = "GET", fn = "files" }
+    files_delete    = { resource = aws_api_gateway_resource.file_item.id, method = "DELETE", fn = "files" }
+    files_download  = { resource = aws_api_gateway_resource.file_download.id, method = "GET", fn = "download" }
   }
 }
 
-resource "aws_api_gateway_method" "upload_post" {
-  for_each      = local.upload_routes
+resource "aws_api_gateway_method" "route" {
+  for_each      = local.routes
   rest_api_id   = aws_api_gateway_rest_api.api.id
-  resource_id   = each.value
-  http_method   = "POST"
+  resource_id   = each.value.resource
+  http_method   = each.value.method
   authorization = "NONE"
 }
 
-resource "aws_api_gateway_integration" "upload_post" {
-  for_each                = local.upload_routes
+resource "aws_api_gateway_integration" "route" {
+  for_each                = local.routes
   rest_api_id             = aws_api_gateway_rest_api.api.id
-  resource_id             = each.value
-  http_method             = aws_api_gateway_method.upload_post[each.key].http_method
-  integration_http_method = "POST"
+  resource_id             = each.value.resource
+  http_method             = aws_api_gateway_method.route[each.key].http_method
+  integration_http_method = "POST" # API Gateway always calls Lambda with POST
   type                    = "AWS_PROXY"
-  uri                     = aws_lambda_function.upload.invoke_arn
+  uri                     = aws_lambda_function.fn[each.value.fn].invoke_arn
 }
 
-# One permission covers every route of this API.
-resource "aws_lambda_permission" "upload_from_api" {
+# One permission per function covers every route of this API.
+resource "aws_lambda_permission" "from_api" {
+  for_each      = aws_lambda_function.fn
   statement_id  = "AllowApiGatewayInvoke"
   action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.upload.function_name
+  function_name = each.value.function_name
   principal     = "apigateway.amazonaws.com"
   source_arn    = "${aws_api_gateway_rest_api.api.execution_arn}/*/*"
 }
 
-# CORS preflight for the same routes. The browser sends OPTIONS before a POST
-# with a JSON body; a mock integration answers it without calling a Lambda.
-resource "aws_api_gateway_method" "upload_options" {
-  for_each      = local.upload_routes
+# CORS preflight. The browser sends OPTIONS before a request with a JSON body or
+# a non-simple method; a mock integration answers it without calling a Lambda.
+resource "aws_api_gateway_method" "options" {
+  for_each      = local.routes
   rest_api_id   = aws_api_gateway_rest_api.api.id
-  resource_id   = each.value
+  resource_id   = each.value.resource
   http_method   = "OPTIONS"
   authorization = "NONE"
 }
 
-resource "aws_api_gateway_integration" "upload_options" {
-  for_each    = local.upload_routes
+resource "aws_api_gateway_integration" "options" {
+  for_each    = local.routes
   rest_api_id = aws_api_gateway_rest_api.api.id
-  resource_id = each.value
-  http_method = aws_api_gateway_method.upload_options[each.key].http_method
+  resource_id = each.value.resource
+  http_method = aws_api_gateway_method.options[each.key].http_method
   type        = "MOCK"
 
   request_templates = {
@@ -89,11 +121,11 @@ resource "aws_api_gateway_integration" "upload_options" {
   }
 }
 
-resource "aws_api_gateway_method_response" "upload_options" {
-  for_each    = local.upload_routes
+resource "aws_api_gateway_method_response" "options" {
+  for_each    = local.routes
   rest_api_id = aws_api_gateway_rest_api.api.id
-  resource_id = each.value
-  http_method = aws_api_gateway_method.upload_options[each.key].http_method
+  resource_id = each.value.resource
+  http_method = aws_api_gateway_method.options[each.key].http_method
   status_code = "200"
 
   response_parameters = {
@@ -103,25 +135,25 @@ resource "aws_api_gateway_method_response" "upload_options" {
   }
 }
 
-resource "aws_api_gateway_integration_response" "upload_options" {
-  for_each    = local.upload_routes
+resource "aws_api_gateway_integration_response" "options" {
+  for_each    = local.routes
   rest_api_id = aws_api_gateway_rest_api.api.id
-  resource_id = each.value
-  http_method = aws_api_gateway_method.upload_options[each.key].http_method
-  status_code = aws_api_gateway_method_response.upload_options[each.key].status_code
+  resource_id = each.value.resource
+  http_method = aws_api_gateway_method.options[each.key].http_method
+  status_code = aws_api_gateway_method_response.options[each.key].status_code
 
   response_parameters = {
     "method.response.header.Access-Control-Allow-Origin"  = "'${var.allowed_origin}'"
     "method.response.header.Access-Control-Allow-Headers" = "'Content-Type'"
-    "method.response.header.Access-Control-Allow-Methods" = "'GET,POST,DELETE,OPTIONS'"
+    "method.response.header.Access-Control-Allow-Methods" = "'${each.value.method},OPTIONS'"
   }
 
-  depends_on = [aws_api_gateway_integration.upload_options]
+  depends_on = [aws_api_gateway_integration.options]
 }
 
 # ---------------------------------------------------------------------------
-# Deployment and stage. The trigger forces a new deployment whenever a route
-# or the function code changes.
+# Deployment and stage. The trigger forces a new deployment whenever a route or
+# the code of a function changes.
 # ---------------------------------------------------------------------------
 
 resource "aws_api_gateway_deployment" "api" {
@@ -129,16 +161,12 @@ resource "aws_api_gateway_deployment" "api" {
 
   triggers = {
     redeploy = sha1(jsonencode([
-      aws_api_gateway_resource.uploads.id,
-      aws_api_gateway_resource.upload_file.id,
-      aws_api_gateway_resource.upload_urls.id,
-      aws_api_gateway_resource.upload_complete.id,
-      [for k, m in aws_api_gateway_method.upload_post : m.id],
-      [for k, i in aws_api_gateway_integration.upload_post : i.id],
-      [for k, m in aws_api_gateway_method.upload_options : m.id],
-      [for k, i in aws_api_gateway_integration.upload_options : i.id],
-      [for k, r in aws_api_gateway_integration_response.upload_options : r.id],
-      aws_lambda_function.upload.source_code_hash,
+      [for k, m in aws_api_gateway_method.route : m.id],
+      [for k, i in aws_api_gateway_integration.route : i.id],
+      [for k, m in aws_api_gateway_method.options : m.id],
+      [for k, i in aws_api_gateway_integration.options : i.id],
+      [for k, r in aws_api_gateway_integration_response.options : r.id],
+      [for k, f in aws_lambda_function.fn : f.source_code_hash],
     ]))
   }
 
@@ -147,9 +175,9 @@ resource "aws_api_gateway_deployment" "api" {
   }
 
   depends_on = [
-    aws_api_gateway_integration.upload_post,
-    aws_api_gateway_integration.upload_options,
-    aws_api_gateway_integration_response.upload_options,
+    aws_api_gateway_integration.route,
+    aws_api_gateway_integration.options,
+    aws_api_gateway_integration_response.options,
   ]
 }
 

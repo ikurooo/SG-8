@@ -12,7 +12,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"net/http"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -20,8 +19,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/smithy-go"
 
+	"filestore/internal/apierr"
 	"filestore/internal/files"
 )
 
@@ -38,49 +37,23 @@ const (
 	maxMimeTypeBytes = 255
 )
 
-// Error codes, as listed in openapi.yaml.
+// The error type and codes live in apierr so all handlers share them.
+type Error = apierr.Error
+
 const (
-	CodeInvalidRequest   = "INVALID_REQUEST"
-	CodeFileTooLarge     = "FILE_TOO_LARGE"
-	CodeNotFound         = "NOT_FOUND"
-	CodeInvalidState     = "INVALID_STATE"
-	CodeUploadIncomplete = "UPLOAD_INCOMPLETE"
+	CodeInvalidRequest   = apierr.CodeInvalidRequest
+	CodeFileTooLarge     = apierr.CodeFileTooLarge
+	CodeNotFound         = apierr.CodeNotFound
+	CodeInvalidState     = apierr.CodeInvalidState
+	CodeUploadIncomplete = apierr.CodeUploadIncomplete
 )
 
-// Error is a problem caused by the client. Any other error means a server fault.
-type Error struct {
-	Status  int
-	Code    string
-	Message string
-}
-
-func (e *Error) Error() string { return e.Code + ": " + e.Message }
-
 func badRequest(code, format string, args ...any) *Error {
-	return &Error{Status: http.StatusBadRequest, Code: code, Message: fmt.Sprintf(format, args...)}
+	return apierr.BadRequest(code, format, args...)
 }
-
-func notFound() *Error {
-	return &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "file not found"}
-}
-
-func conflict(format string, args ...any) *Error {
-	return &Error{Status: http.StatusConflict, Code: CodeInvalidState, Message: fmt.Sprintf(format, args...)}
-}
-
-// hasCode reports whether err is an AWS API error with one of the given codes.
-func hasCode(err error, codes ...string) bool {
-	var ae smithy.APIError
-	if !errors.As(err, &ae) {
-		return false
-	}
-	for _, c := range codes {
-		if ae.ErrorCode() == c {
-			return true
-		}
-	}
-	return false
-}
+func notFound() *Error                           { return apierr.NotFound() }
+func conflict(format string, args ...any) *Error { return apierr.Conflict(format, args...) }
+func hasCode(err error, codes ...string) bool    { return apierr.HasCode(err, codes...) }
 
 // S3API is the part of *s3.Client that the service uses.
 type S3API interface {

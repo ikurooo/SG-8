@@ -165,6 +165,11 @@ paths:
         | `UPLOADING`, `DELETING` | `409` |
 
         Clients poll this endpoint every `retryAfterSeconds` while they receive `202`.
+
+        Download URLs make the browser save the file under its real name (`Content-Disposition`).
+        A restored copy whose time is up, or whose object is missing, is treated as `COMPRESSED` and a new
+        restore starts (decision D1). `503 UNAVAILABLE` means a restore is needed but the restore workflow
+        is not deployed; the file stays `COMPRESSED`.
       responses:
         '200':
           description: Download URL available
@@ -182,6 +187,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '503':
+          description: The file needs a restore but the restore workflow is not deployed (yet)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /files/{fileId}:
     parameters:
@@ -194,7 +205,8 @@ paths:
         Sets the status to `DELETING`, stops a running workflow (via the stored `executionArn`), aborts
         an open multipart upload, removes objects from `originals`, `compressed` and `restored`, then
         deletes the record. Safe to retry after a partial failure: a record in `DELETING` is simply
-        processed again.
+        processed again. Nothing is deleted while a running workflow could not be stopped.
+        Answers `404` when no record exists, including on a second call after success.
       responses:
         '204':
           description: File deleted
@@ -453,6 +465,7 @@ components:
                 - NOT_FOUND
                 - INVALID_STATE
                 - UPLOAD_INCOMPLETE
+                - UNAVAILABLE
                 - INTERNAL
             message:
               type: string
