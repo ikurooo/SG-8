@@ -40,3 +40,5 @@ frontend/dist/
 .vscode/*
 !.vscode/extensions.json
 *.swpvolume/
+
+bin

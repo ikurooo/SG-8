@@ -1,4 +1,4 @@
-.PHONY: up down reset health build deploy destroy test test-integration test-e2e test-all require-localstack
+.PHONY: up down reset health build deploy destroy test test-integration test-e2e test-all require-localstack cli roundtrip
 
 # Pick the Lambda architecture that matches this machine's Docker.
 UNAME_M := $(shell uname -m)
@@ -66,3 +66,18 @@ test-e2e: require-localstack
 	cd backend && API_URL=$$API_URL go test -tags e2e -count=1 -v ./e2e/...
 
 test-all: test test-integration test-e2e
+
+# ---- Command line client ---------------------------------------------------
+# make cli         build bin/fcli for this machine
+# make roundtrip   repeated upload -> download -> compare against the deployed API
+#                  override the options:  make roundtrip ROUNDTRIP_ARGS="-n 20 -size 1GiB"
+
+cli:
+	cd backend && go build -o ../bin/fcli ./cmd/cli
+
+ROUNDTRIP_ARGS ?= -n 3 -size 50MB -wait-compress=false
+
+roundtrip: cli require-localstack
+	@API_URL=$$(terraform -chdir=infra output -raw api_url 2>/dev/null) || { echo "No deployment found. Run: make deploy"; exit 1; }; \
+	echo "API: $$API_URL"; \
+	API_URL=$$API_URL ./bin/fcli roundtrip $(ROUNDTRIP_ARGS)
