@@ -50,7 +50,7 @@ env.sh               dummy AWS credentials + endpoint (source it)
 .env.example         template for your local, uncommitted .env
 Makefile             shortcuts for the commands above
 infra/               Terraform: buckets, DynamoDB table, API Gateway, Lambdas
-backend/cmd/         one folder per Lambda: upload, files, download
+backend/cmd/         one folder per Lambda: upload, files, download, inspect, compress, decompress
 backend/internal/    shared code: files (state machine, store), upload, filesapi, httpx, apierr
 backend/e2e/         end-to-end tests against the deployed system
 backend/cmd/cli/     command line client (upload, download, list, delete, roundtrip)
