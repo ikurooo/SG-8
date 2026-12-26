@@ -32,7 +32,7 @@ health:
 
 build:
 	mkdir -p backend/build
-	@for fn in upload files download; do \
+	@for fn in upload files download inspect compress decompress; do \
 		echo "building $$fn"; \
 		mkdir -p backend/build/$$fn; \
 		(cd backend && GOOS=linux GOARCH=$(GOARCH) CGO_ENABLED=0 go build -tags lambda.norpc -o build/$$fn/bootstrap ./cmd/$$fn) || exit 1; \
