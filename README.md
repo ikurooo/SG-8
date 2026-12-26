@@ -50,6 +50,7 @@ env.sh               dummy AWS credentials + endpoint (source it)
 .env.example         template for your local, uncommitted .env
 Makefile             shortcuts for the commands above
 infra/               Terraform: buckets, DynamoDB table, API Gateway, Lambdas
+infra/events.tf      the trigger: S3 event -> EventBridge -> compression workflow, plus its DLQ
 backend/cmd/         one folder per Lambda: upload, files, download, inspect, compress, decompress
 backend/internal/    shared code: files (state machine, store), upload, filesapi, httpx, apierr
 backend/e2e/         end-to-end tests against the deployed system
@@ -59,6 +60,32 @@ backend/internal/fakeapi/  in-memory fake of the API, used to test the client
 openapi.yaml         REST API contract
 docs/files-record.md DynamoDB `files` record and status transitions
 ```
+
+## The compression trigger
+
+An upload finishing in `originals` puts an `Object Created` event on the EventBridge
+default bus, and a rule starts the compression workflow with
+`{fileId, bucket, key, size}`.
+
+The rule is **off until the workflow exists**. Until someone passes a real ARN, an
+upload simply stays `UPLOADED` and an operator re-triggers it (UC-08):
+
+```bash
+terraform -chdir=infra apply -var compression_state_machine_arn=arn:aws:states:...
+```
+
+Events that cannot start the workflow go to the `compression-trigger-dlq` queue, with
+the reason in the message attributes:
+
+```bash
+aws --endpoint-url http://localhost:4566 sqs receive-message \
+  --queue-url $(terraform -chdir=infra output -raw trigger_dlq_url) \
+  --message-attribute-names All
+```
+
+Lifecycle rules (`restored` expires after 1 day, stale multipart uploads are aborted
+after 7) are configured but it was never checked whether LocalStack enforces them, so
+do not rely on them locally. See D1 and D7 in `docs/files-record.md`.
 
 ## Rules of the road
 
@@ -71,6 +98,10 @@ docs/files-record.md DynamoDB `files` record and status transitions
 
 - `InvalidAccessKeyId` → `env.sh` was not sourced in this terminal. Check `echo $AWS_ENDPOINT_URL`.
 - `BucketAlreadyOwnedByYou` or similar "already exists" errors → `make reset`, then `make deploy`.
+- `dial tcp: lookup localhost ... no such host` during `make deploy` -> your `/etc/hosts` has no
+  `127.0.0.1 localhost` line. Terraform reads that file directly and does not fall back to systemd-resolved.
+- `InvalidClientTokenId` from `aws sqs ...` -> aws-cli v1 ignores `AWS_ENDPOINT_URL` for SQS.
+  Pass `--endpoint-url http://localhost:4566` explicitly.
 - `make up` times out → run `docker compose logs localstack`. Is Docker running? Does the image ask for an auth token?
 
 ## Further reading
