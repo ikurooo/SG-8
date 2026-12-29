@@ -1,0 +1,67 @@
+@import 'tailwindcss';
+@plugin '@tailwindcss/forms';
+@plugin '@tailwindcss/typography';
+
+/*
+ * Base styles for the page. Everything else is done with Tailwind classes in
+ * src/routes/+page.svelte. This file is Tailwind 4 syntax: with Tailwind 3,
+ * replace the line above with the three @tailwind directives
+ * (base, components, utilities).
+ */
+
+@layer base {
+    html {
+        color-scheme: light;
+        -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+        font-family:
+            ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
+    }
+
+    /* Tailwind 4 resets buttons to the default arrow cursor; clickable things should show a hand. */
+    button:not(:disabled),
+    [role='button']:not(:disabled) {
+        cursor: pointer;
+    }
+
+    button:disabled {
+        cursor: not-allowed;
+        opacity: 0.6;
+    }
+
+    /* A visible focus ring for keyboard users (the text field has its own). */
+    button:focus-visible,
+    a:focus-visible,
+    [role='button']:focus-visible {
+        @apply outline-2 outline-offset-2 outline-indigo-500;
+    }
+
+    /* Numbers in sizes, speeds and times should not jump around while they update. */
+    td,
+    [role='progressbar']+p {
+        font-variant-numeric: tabular-nums;
+    }
+
+    code {
+        font-family:
+            ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+        font-size: 0.9em;
+    }
+}
+
+/* People who ask their system for less motion get no pulsing or spinning. */
+@media (prefers-reduced-motion: reduce) {
+
+    .animate-pulse,
+    .animate-spin {
+        animation: none;
+    }
+
+    .transition-\[width\] {
+        transition: none;
+    }
+}

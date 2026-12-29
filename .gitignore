@@ -1,2 +1,44 @@
+.terraform/
+*.tfstate
+*.tfstate.backup
 .env
 volume/
+
+# --- Secrets and local configuration ---------------------------------------
+.env
+.env.*
+!.env.example
+
+# --- LocalStack ------------------------------------------------------------
+.localstack/
+
+# --- Terraform -------------------------------------------------------------
+# State can contain sensitive values and causes merge conflicts.
+# Do commit infra/.terraform.lock.hcl: it pins the provider versions.
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+
+# --- Go / Lambda build output ----------------------------------------------
+# Created by `make build`
+backend/build/
+backend/bootstrap
+*.test
+coverage.out
+
+# --- Web app (SvelteKit) ---------------------------------------------------
+node_modules/
+.svelte-kit/
+frontend/build/
+frontend/dist/
+
+# --- Editors and operating system ------------------------------------------
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swpvolume/
+
+bin
